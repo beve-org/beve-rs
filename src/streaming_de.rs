@@ -14,6 +14,7 @@ use crate::aligned::{
 use crate::de::{
     ComplexArrayPlan, EnumIndexAccess, HalfBitsDeserializer, HalfKind, NumDe, ScalarDe,
     VariantAccessNoValue, complex_array_plan, le_signed, widen_complex_components,
+    widen_complex_components_into,
 };
 use crate::error::{Error, Result};
 use crate::header::*;
@@ -26,8 +27,9 @@ use crate::size::{read_size_from_reader, read_size_from_reader_with_first_byte};
 /// A BEVE deserializer that reads directly from a [`std::io::Read`].
 ///
 /// Unlike [`from_slice`](crate::from_slice), this does not require the entire
-/// input to be in memory. Typed arrays are bulk-read into temporary buffers;
-/// all other types are read incrementally.
+/// input to be in memory. Arrays behind the bulk `#[serde(with = ...)]`
+/// helpers are read in bulk straight into the field's `Vec`; all other types
+/// are read incrementally.
 pub struct StreamingDeserializer<R: Read> {
     reader: R,
     peeked: Option<u8>,
@@ -40,7 +42,11 @@ pub struct StreamingDeserializer<R: Read> {
 /// decoder's twin ([`crate::de`]) has a borrowed variant in place of `Scalar`:
 /// a reader has nothing to lend, and cannot rewind past a header it has read.
 enum StreamingComplexPayload {
-    /// A payload already at the destination width, read into a buffer.
+    /// Read, at the destination width, into the destination the helper lent
+    /// ([`crate::lend`]).
+    Lent,
+    /// A payload already at the destination width, read into a buffer. Only
+    /// when no destination was lent for the marker.
     Owned(Vec<u8>),
     /// Header consumed, and only the element-wise path can convert this pair.
     ElementWise {
@@ -204,14 +210,17 @@ impl<R: Read> StreamingDeserializer<R> {
 
     /// Streaming twin of `Deserializer::typed_array_payload`: if the value here is
     /// a typed numeric array matching `(class, byte_code)`, bulk-read its payload
-    /// into a `Vec<u8>`; otherwise return `None` (the caller falls back to the
-    /// element-wise path). Used by the bulk `#[serde(with = ...)]` decode markers.
+    /// straight into the destination lent for `marker` (`Some(None)`), or into a
+    /// `Vec<u8>` when none was lent (`Some(Some(bytes))`); otherwise return
+    /// `None` (the caller falls back to the element-wise path). Used by the bulk
+    /// `#[serde(with = ...)]` decode markers.
     fn typed_array_payload(
         &mut self,
+        marker: &str,
         class: u8,
         byte_code: u8,
         elem_size: usize,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<Option<Vec<u8>>>> {
         let header = self.peek_byte()?;
         if parse_type(header) == TYPE_TYPED_ARRAY
             && parse_subtype(header) == class
@@ -220,7 +229,11 @@ impl<R: Read> StreamingDeserializer<R> {
             self.read_byte()?;
             let len = self.read_size()? as usize;
             let payload = len.checked_mul(elem_size).ok_or(Error::InvalidSize)?;
-            Ok(Some(self.read_exact_vec(payload)?))
+            if let Some(mut sink) = crate::lend::take(marker) {
+                sink.fill(len, elem_size, &mut |dst| self.read_exact_into(dst))?;
+                return Ok(Some(None));
+            }
+            Ok(Some(Some(self.read_exact_vec(payload)?)))
         } else {
             Ok(None)
         }
@@ -233,8 +246,12 @@ impl<R: Read> StreamingDeserializer<R> {
     /// reader has nothing to lend. Where that decoder rewinds to hand a shape it
     /// declines back to `deserialize_any`, this one cannot, so a decision it
     /// makes from the parsed header it must also carry out from there.
+    ///
+    /// Where the helper lent a destination for `marker`, an array the plan
+    /// takes in bulk is read (and widened, chunk by chunk) straight into it.
     fn complex_array_payload(
         &mut self,
+        marker: &str,
         class: u8,
         byte_code: u8,
         scalar_size: usize,
@@ -263,7 +280,41 @@ impl<R: Read> StreamingDeserializer<R> {
 
         // Unlike the slice decoder this decides before reading, since the
         // element-wise access reads the payload itself.
-        match complex_array_plan(src_class, src_byte_code, len, class, byte_code, scalar_size)? {
+        let plan =
+            complex_array_plan(src_class, src_byte_code, len, class, byte_code, scalar_size)?;
+        if !matches!(plan, ComplexArrayPlan::ElementWise)
+            && let Some(mut sink) = crate::lend::take(marker)
+        {
+            let value_size = 2 * scalar_size;
+            if matches!(plan, ComplexArrayPlan::AsIs { .. }) {
+                sink.fill(len, value_size, &mut |dst| self.read_exact_into(dst))?;
+            } else {
+                // `complex_array_plan` only widens between known widths.
+                let src_width = numeric_width(src_class, src_byte_code)
+                    .ok_or(Error::Unsupported("unsupported complex component width"))?;
+                let mut raw = Vec::new();
+                sink.fill(len, value_size, &mut |dst| {
+                    raw.resize(dst.len() / scalar_size * src_width, 0);
+                    self.read_exact_into(&mut raw)?;
+                    if widen_complex_components_into(
+                        &raw,
+                        src_class,
+                        src_byte_code,
+                        class,
+                        byte_code,
+                        dst,
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(Error::Unsupported(
+                            "complex widening plan and converter disagree",
+                        ))
+                    }
+                })?;
+            }
+            return Ok(Some(StreamingComplexPayload::Lent));
+        }
+        match plan {
             ComplexArrayPlan::AsIs { payload_len } => Ok(Some(StreamingComplexPayload::Owned(
                 self.read_exact_vec(payload_len)?,
             ))),
@@ -621,14 +672,20 @@ impl<'de, R: Read> serde::Deserializer<'de> for &mut StreamingDeserializer<R> {
                 // Bulk-array `#[serde(with = ...)]` markers (see the in-memory
                 // `Deserializer::deserialize_newtype_struct`); hand the bulk-read
                 // payload to the visitor, else fall back to element-wise.
+                //
+                // A payload read into the destination the helper lent is
+                // announced with `visit_unit`; the helper's visitor collects
+                // it from there (see `crate::lend`).
                 if let Some((class, byte_code, elem_size)) = crate::ext::typed_array_tag(name) {
-                    return match self.typed_array_payload(class, byte_code, elem_size)? {
-                        Some(v) => visitor.visit_byte_buf(v),
+                    return match self.typed_array_payload(name, class, byte_code, elem_size)? {
+                        Some(None) => visitor.visit_unit(),
+                        Some(Some(v)) => visitor.visit_byte_buf(v),
                         None => self.deserialize_any(visitor),
                     };
                 }
                 if let Some((class, byte_code, scalar_size)) = crate::ext::complex_array_tag(name) {
-                    return match self.complex_array_payload(class, byte_code, scalar_size)? {
+                    return match self.complex_array_payload(name, class, byte_code, scalar_size)? {
+                        Some(StreamingComplexPayload::Lent) => visitor.visit_unit(),
                         Some(StreamingComplexPayload::Owned(v)) => visitor.visit_byte_buf(v),
                         Some(StreamingComplexPayload::ElementWise {
                             len,

@@ -53,6 +53,9 @@
 //! the field decodes to exactly what it would without the annotation: these
 //! helpers are a throughput change and never a semantic one.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use bytemuck::AnyBitPattern;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -60,6 +63,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::de::reserve_from_hint;
 use crate::ext::{Complex, ComplexElement, ComplexSlice, serialize_typed_slice};
 use crate::fast::BeveTypedSlice;
+use crate::lend::Lend;
 
 // ---------------------------------------------------------------------------
 // The markers for both array kinds live in `crate::ext`, next to the wrapper
@@ -113,7 +117,13 @@ fn bytes_to_vec<E: AnyBitPattern>(payload: &[u8], scalar_size: usize) -> Vec<E> 
 // ---------------------------------------------------------------------------
 
 /// Visitor for a typed numeric array decoded into `Vec<S>`.
-struct TypedArrayVisitor<S>(core::marker::PhantomData<S>);
+///
+/// `lent` is where a streaming decoder leaves the array when it reads it
+/// straight into the destination the helper lent ([`crate::lend`]), saying so
+/// with `visit_unit`.
+struct TypedArrayVisitor<S> {
+    lent: Rc<Cell<Option<Vec<S>>>>,
+}
 
 impl<'de, S> Visitor<'de> for TypedArrayVisitor<S>
 where
@@ -134,6 +144,9 @@ where
     fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
         Ok(bytes_to_vec::<S>(&v, S::ELEM_SIZE))
     }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        take_lent(&self.lent, &self)
+    }
     fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut out = Vec::with_capacity(reserve_from_hint::<S>(seq.size_hint()));
         while let Some(x) = seq.next_element::<S>()? {
@@ -148,7 +161,11 @@ where
 
 /// Visitor for a complex array decoded into `Vec<T>`, where `T` is layout-
 /// compatible with `Complex<S>` (two contiguous `S` scalars: re then im).
-struct ComplexArrayVisitor<S, T>(core::marker::PhantomData<(S, T)>);
+/// `lent` as for [`TypedArrayVisitor`].
+struct ComplexArrayVisitor<S, T> {
+    lent: Rc<Cell<Option<Vec<T>>>>,
+    scalar: core::marker::PhantomData<S>,
+}
 
 impl<'de, S, T> Visitor<'de> for ComplexArrayVisitor<S, T>
 where
@@ -170,6 +187,9 @@ where
     fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
         Ok(bytes_to_vec::<T>(&v, S::ELEM_SIZE))
     }
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        take_lent(&self.lent, &self)
+    }
     fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut out = Vec::with_capacity(reserve_from_hint::<T>(seq.size_hint()));
         while let Some(x) = seq.next_element::<T>()? {
@@ -180,6 +200,17 @@ where
     fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         Vec::<T>::deserialize(d)
     }
+}
+
+/// The array a decoder read into the lent destination. A unit with nothing
+/// lent behind it is a genuine null on the wire, refused as serde's default
+/// `visit_unit` would refuse it.
+fn take_lent<E: de::Error, T>(
+    lent: &Cell<Option<Vec<T>>>,
+    expected: &dyn de::Expected,
+) -> Result<Vec<T>, E> {
+    lent.take()
+        .ok_or_else(|| E::invalid_type(de::Unexpected::Unit, expected))
 }
 
 /// Backstops against a wrong `unsafe impl ComplexElement`. Alignment matters
@@ -244,9 +275,10 @@ pub mod typed {
                 pub fn deserialize<'de, D: Deserializer<'de>>(
                     deserializer: D,
                 ) -> Result<Vec<$module>, D::Error> {
+                    let lend = Lend::<$module>::new($nt, core::mem::size_of::<$module>());
                     deserializer.deserialize_newtype_struct(
                         $nt,
-                        TypedArrayVisitor::<$module>(core::marker::PhantomData),
+                        TypedArrayVisitor::<$module> { lent: lend.slot() },
                     )
                 }
             }
@@ -533,9 +565,13 @@ pub mod complex_array {
                     T: ComplexElement<Component = $scalar> + AnyBitPattern + Deserialize<'de>,
                 {
                     assert_complex_layout::<$scalar, T>();
+                    let lend = Lend::<T>::new($nt, core::mem::size_of::<$scalar>());
                     deserializer.deserialize_newtype_struct(
                         $nt,
-                        ComplexArrayVisitor::<$scalar, T>(core::marker::PhantomData),
+                        ComplexArrayVisitor::<$scalar, T> {
+                            lent: lend.slot(),
+                            scalar: core::marker::PhantomData,
+                        },
                     )
                 }
             }
@@ -663,5 +699,152 @@ mod marker_tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), names.len(), "markers must be distinct");
+    }
+}
+
+#[cfg(test)]
+mod lend_route_tests {
+    //! The streaming decoder reads a bulk array straight into the `Vec` the
+    //! helper lends it. Equality with the slice decoder is what the round
+    //! trips check; these check the route, across the chunk and first-reserve
+    //! boundaries of `fast::fill_le_vec`.
+    use crate::ext::Complex;
+    use crate::lend::taken;
+    use serde::{Deserialize, Serialize};
+    use std::io::Cursor;
+
+    /// Past both `fill_le_vec`'s 1 MiB chunk and its 8 MiB first reserve, and
+    /// not a multiple of either.
+    const LONG: usize = (9 << 20) / 8 + 3;
+
+    #[derive(Serialize, Deserialize, PartialEq, Debug)]
+    struct Frame {
+        #[serde(with = "crate::typed::f64")]
+        samples: Vec<f64>,
+        #[serde(with = "crate::complex_array::f32")]
+        iq: Vec<Complex<f32>>,
+        #[serde(with = "crate::typed::vec::u16")]
+        rows: Vec<Vec<u16>>,
+    }
+
+    fn frame(n: usize) -> Frame {
+        Frame {
+            samples: (0..n).map(|i| i as f64 * 0.25 - 7.0).collect(),
+            iq: (0..n)
+                .map(|i| Complex {
+                    re: i as f32,
+                    im: -(i as f32) * 0.5,
+                })
+                .collect(),
+            rows: vec![vec![], (0..n as u16).collect(), vec![9]],
+        }
+    }
+
+    /// Decode `bytes` from a reader, returning the frame and the lends taken.
+    fn stream<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> (crate::Result<T>, usize) {
+        let before = taken();
+        let out = crate::from_reader_streaming(Cursor::new(bytes));
+        (out, taken() - before)
+    }
+
+    #[test]
+    fn every_bulk_array_is_read_into_the_lent_destination() {
+        for n in [0, 1, 7, LONG] {
+            let want = frame(n);
+            let bytes = crate::to_vec(&want).unwrap();
+            let (got, lends) = stream::<Frame>(&bytes);
+            assert_eq!(got.unwrap(), want, "n = {n}");
+            // Two flat fields and one lend per row, the empty ones included:
+            // the helpers write an empty array as an empty typed one.
+            let arrays = 2 + want.rows.len();
+            assert_eq!(lends, arrays, "n = {n}");
+            assert_eq!(crate::from_slice::<Frame>(&bytes).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn a_widened_array_is_converted_into_the_lent_destination() {
+        #[derive(Serialize)]
+        struct Src {
+            iq: Vec<Complex<i16>>,
+        }
+        #[derive(Deserialize)]
+        struct Dst {
+            #[serde(with = "crate::complex_array::f32")]
+            iq: Vec<Complex<f32>>,
+        }
+        // i16 to f32 doubles the width, so source and destination chunks
+        // differ, and the destination crosses the first-reserve boundary.
+        let src: Vec<Complex<i16>> = (0..LONG)
+            .map(|i| Complex {
+                re: i as i16,
+                im: (i as i16).wrapping_mul(-3),
+            })
+            .collect();
+        let bytes = crate::to_vec(&Src { iq: src.clone() }).unwrap();
+        let want: Vec<Complex<f32>> = src
+            .iter()
+            .map(|c| Complex {
+                re: c.re as f32,
+                im: c.im as f32,
+            })
+            .collect();
+
+        let (got, lends) = stream::<Dst>(&bytes);
+        assert_eq!(got.unwrap().iq, want);
+        assert_eq!(lends, 1);
+
+        let before = taken();
+        assert_eq!(crate::from_slice::<Dst>(&bytes).unwrap().iq, want);
+        assert_eq!(taken() - before, 1, "the slice decoder widens in place too");
+    }
+
+    /// With nothing lent (a wrapper that forwarded the call somewhere the
+    /// thread-local cannot reach), the decoder stages the payload as before.
+    #[test]
+    fn without_a_lend_the_payload_is_staged_as_before() {
+        use super::{ComplexArrayVisitor, TypedArrayVisitor};
+        use serde::Deserializer as _;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let want = frame(LONG);
+        let before = taken();
+
+        let bytes = crate::to_vec_typed_slice(&want.samples);
+        let got = crate::StreamingDeserializer::new(Cursor::new(&bytes))
+            .deserialize_newtype_struct(
+                crate::ext::NT_TYPED_ARRAY_F64,
+                TypedArrayVisitor::<f64> {
+                    lent: Rc::new(Cell::new(None)),
+                },
+            )
+            .unwrap();
+        assert_eq!(got, want.samples);
+
+        let bytes = crate::to_vec(&crate::ComplexSlice(&want.iq)).unwrap();
+        let got = crate::StreamingDeserializer::new(Cursor::new(&bytes))
+            .deserialize_newtype_struct(
+                crate::ext::NT_COMPLEX_ARRAY_F32,
+                ComplexArrayVisitor::<f32, Complex<f32>> {
+                    lent: Rc::new(Cell::new(None)),
+                    scalar: core::marker::PhantomData,
+                },
+            )
+            .unwrap();
+        assert_eq!(got, want.iq);
+
+        assert_eq!(taken(), before);
+    }
+
+    #[test]
+    fn a_payload_cut_short_errors_in_every_chunk() {
+        let bytes = crate::to_vec(&frame(LONG)).unwrap();
+        // The first field's payload ends 8 * LONG bytes in, give or take its
+        // header; cut inside the first chunk, past it, and past the reserve.
+        for cut in [64, (2 << 20) + 5, (8 << 20) + 5] {
+            let (got, _) = stream::<Frame>(&bytes[..cut]);
+            assert!(got.is_err(), "cut at {cut}");
+        }
     }
 }

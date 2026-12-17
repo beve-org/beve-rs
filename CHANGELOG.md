@@ -6,6 +6,12 @@ Through 9.x there was one exemption, for the `mat` feature's hdf5-pure version. 
 
 Entries for 4.0.0 and earlier were written after the fact, from the tagged releases and their merged pull requests, so they summarize each release rather than enumerate it. 5.0.0 onward is written as part of the change.
 
+## Unreleased
+
+### Changed
+
+- `from_reader_streaming` reads each `beve::typed::*` and `beve::complex_array::*` array straight into the field's `Vec`, dropping a temporary buffer and a copy per array. A complex array widened to another class (in-memory or streaming) is converted straight into the field too. Decoded values are unchanged.
+
 ## 11.2.0 - 2026-11-25
 
 `beve::typed::option` and `beve::typed::vec` gain `usize` and `isize`. No breaking change, and the bytes beve writes are unchanged.

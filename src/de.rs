@@ -103,7 +103,11 @@ pub const MAX_RECURSION_DEPTH: usize = 128;
 enum ComplexArrayPayload<'de> {
     /// The array's class already matches the destination: its payload, borrowed.
     Borrowed(&'de [u8]),
-    /// A different class, converted into the destination width.
+    /// A different class, converted into the destination the helper lent
+    /// ([`crate::lend`]).
+    Lent,
+    /// A different class, converted into the destination width. Only when no
+    /// destination was lent for the marker.
     Owned(Vec<u8>),
     /// Header consumed, and only the element-wise path can convert this pair.
     /// The caller drives the ordinary complex-array sequence access from here,
@@ -220,11 +224,32 @@ pub(crate) fn widen_complex_components(
     dst_class: u8,
     dst_bc: u8,
 ) -> Option<Vec<u8>> {
+    let src_width = numeric_width(src_class, src_bc)?;
+    let dst_width = numeric_width(dst_class, dst_bc)?;
+    if !src.len().is_multiple_of(src_width) {
+        return None;
+    }
+    let mut out = vec![0u8; src.len() / src_width * dst_width];
+    widen_complex_components_into(src, src_class, src_bc, dst_class, dst_bc, &mut out)
+        .then_some(out)
+}
+
+/// [`widen_complex_components`] into a buffer the caller provides, holding
+/// exactly as many destination components as `src` holds source components.
+/// Returns whether the pair converts; on `false`, `out` is unspecified.
+pub(crate) fn widen_complex_components_into(
+    src: &[u8],
+    src_class: u8,
+    src_bc: u8,
+    dst_class: u8,
+    dst_bc: u8,
+    out: &mut [u8],
+) -> bool {
     // Not merely an early-out: `dst_bc` 2 means f32 under NUM_FLOAT but i32/u32
     // under the integer classes, so without this the match below would happily
     // write floats into an integer destination.
     if dst_class != NUM_FLOAT {
-        return None;
+        return false;
     }
     // Read each component at the source width, convert, write it back at the
     // destination width. Pairing is irrelevant: a complex payload is just `2n`
@@ -237,24 +262,22 @@ pub(crate) fn widen_complex_components(
             // by `numeric_width` where the caller sizes the read. They
             // agree today; if an arm ever pairs a class with the wrong type,
             // refuse the payload rather than dropping the trailing partial
-            // component and returning a silently short `Vec`.
+            // component and returning a silently short result.
             debug_assert_eq!(Some(SW), numeric_width(src_class, src_bc));
-            if !src.len().is_multiple_of(SW) {
-                return None;
+            if !src.len().is_multiple_of(SW) || out.len() != src.len() / SW * DW {
+                return false;
             }
-            let mut out = vec![0u8; src.len() / SW * DW];
             for (o, i) in out.chunks_exact_mut(DW).zip(src.chunks_exact(SW)) {
                 let v = <$src_ty>::from_le_bytes(i.try_into().expect("component width"));
                 let d: $dst_ty = $f(v);
                 o.copy_from_slice(&d.to_le_bytes());
             }
-            out
         }};
     }
 
     // `dst_bc` is a NUM_FLOAT byte code: 2 is f32, 3 is f64. The same-class case
     // never arrives here; the caller borrows that payload instead of copying it.
-    Some(match (dst_bc, src_class, src_bc) {
+    match (dst_bc, src_class, src_bc) {
         (2, NUM_SIGNED, 0) => convert!(i8, f32, |v| v as f32),
         (2, NUM_SIGNED, 1) => convert!(i16, f32, |v| v as f32),
         (2, NUM_SIGNED, 2) => convert!(i32, f32, |v| v as f32),
@@ -283,8 +306,9 @@ pub(crate) fn widen_complex_components(
         (3, NUM_FLOAT, 1) => convert!(u16, f64, |b| HalfKind::F16.to_f64(b)),
         (3, NUM_FLOAT, 2) => convert!(f32, f64, |v| v as f64),
 
-        _ => return None,
-    })
+        _ => return false,
+    }
+    true
 }
 
 #[inline]
@@ -539,8 +563,12 @@ impl<'de> Deserializer<'de> {
     /// value, which is a complex extension but not an array. `deserialize_any`
     /// presents that one as a 2-element sequence of scalars, and rejecting it is
     /// its job, not this one's.
+    ///
+    /// A widened array is converted straight into the destination lent for
+    /// `marker`, where there is one.
     fn complex_array_payload(
         &mut self,
+        marker: &str,
         class: u8,
         byte_code: u8,
         scalar_size: usize,
@@ -565,16 +593,38 @@ impl<'de> Deserializer<'de> {
                 self.read_exact(payload_len)?,
             ))),
             ComplexArrayPlan::Widen { payload_len } => {
-                let widened = widen_complex_components(
-                    self.peek_exact(payload_len)?,
-                    src_class,
-                    src_byte_code,
-                    class,
-                    byte_code,
-                )
-                .ok_or(Error::Unsupported(
-                    "complex widening plan and converter disagree",
-                ))?;
+                let src = self.peek_exact(payload_len)?;
+                if let Some(mut sink) = crate::lend::take(marker) {
+                    // `complex_array_plan` only widens between known widths.
+                    let src_width = numeric_width(src_class, src_byte_code)
+                        .ok_or(Error::Unsupported("unsupported complex component width"))?;
+                    let mut rest = src;
+                    sink.fill(len, 2 * scalar_size, &mut |dst| {
+                        let (chunk, tail) = rest.split_at(dst.len() / scalar_size * src_width);
+                        rest = tail;
+                        if widen_complex_components_into(
+                            chunk,
+                            src_class,
+                            src_byte_code,
+                            class,
+                            byte_code,
+                            dst,
+                        ) {
+                            Ok(())
+                        } else {
+                            Err(Error::Unsupported(
+                                "complex widening plan and converter disagree",
+                            ))
+                        }
+                    })?;
+                    self.pos += payload_len;
+                    return Ok(Some(ComplexArrayPayload::Lent));
+                }
+                let widened =
+                    widen_complex_components(src, src_class, src_byte_code, class, byte_code)
+                        .ok_or(Error::Unsupported(
+                            "complex widening plan and converter disagree",
+                        ))?;
                 self.pos += payload_len;
                 Ok(Some(ComplexArrayPayload::Owned(widened)))
             }
@@ -1042,10 +1092,13 @@ impl<'de> serde::Deserializer<'de> for &mut Deserializer<'de> {
                     };
                 }
                 if let Some((class, byte_code, scalar_size)) = crate::ext::complex_array_tag(name) {
-                    return match self.complex_array_payload(class, byte_code, scalar_size)? {
+                    return match self.complex_array_payload(name, class, byte_code, scalar_size)? {
                         Some(ComplexArrayPayload::Borrowed(bytes)) => {
                             visitor.visit_borrowed_bytes(bytes)
                         }
+                        // Converted into the destination the helper lent; its
+                        // visitor collects it from there (see `crate::lend`).
+                        Some(ComplexArrayPayload::Lent) => visitor.visit_unit(),
                         // A converted payload is owned, so it cannot be borrowed
                         // for `'de`; the visitor copies out of it either way.
                         Some(ComplexArrayPayload::Owned(bytes)) => visitor.visit_byte_buf(bytes),

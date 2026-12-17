@@ -629,10 +629,10 @@ pub fn read_complex_slice<T: BeveTypedSlice>(input: &[u8]) -> Result<Vec<Complex
 /// reader is left positioned immediately after the array, so it composes with
 /// further reads from the same stream.
 ///
-/// The payload is read in capped steps, so a corrupt or hostile length field can
-/// fail the allocation gracefully (`Error`) rather than forcing one huge up-front
-/// allocation; bytes are only committed to the `Vec` once they have actually
-/// arrived.
+/// The first reserve is capped, so a corrupt or hostile length field fails the
+/// allocation gracefully (`Error`) rather than forcing one huge up-front
+/// allocation; the rest is reserved exactly once real bytes have arrived, and
+/// values are only committed to the `Vec` once their bytes have.
 pub fn read_typed_slice_from_reader<T: BeveTypedSlice, R: Read>(mut reader: R) -> Result<Vec<T>> {
     let mut hdr = [0u8; 1];
     reader.read_exact(&mut hdr).map_err(|_| Error::Eof)?;
@@ -689,55 +689,90 @@ pub fn read_complex_slice_from_reader<T: BeveTypedSlice, R: Read>(
 /// little-endian target. `scalar_size` is the width of a single scalar
 /// (`T::ELEM_SIZE`), used only for the big-endian byte-swap.
 fn read_le_payload<E, R: Read>(reader: &mut R, len: usize, scalar_size: usize) -> Result<Vec<E>> {
+    // SAFETY: `E` is `T: BeveTypedSlice` or `Complex<T>` of one: fixed-width
+    // scalars, no padding, every bit pattern valid.
+    unsafe {
+        fill_le_vec(len, scalar_size, |dst| {
+            // Preserve the real reader error (a genuine IO failure is not an
+            // EOF); the header/size reads above use `Eof` since a failure there
+            // is a truncated array header.
+            reader.read_exact(dst).map_err(Error::from)
+        })
+    }
+}
+
+/// Bytes [`fill_le_vec`] hands its writer at a time: small enough that a
+/// converting writer's staging buffer stays small, large enough that a read
+/// per chunk costs nothing.
+const FILL_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Build a `Vec<E>` of `len` values whose little-endian bytes `write` produces,
+/// a chunk at a time, straight into the vector: no staging buffer, and no
+/// reallocation past the first step.
+///
+/// `len` comes off the wire, so it is untrusted. The first reserve is capped at
+/// [`MAX_PREALLOC_BYTES`](crate::de::MAX_PREALLOC_BYTES); only once those
+/// bytes have arrived is the rest reserved, exactly and fallibly, so a forged
+/// count fails with an `Error` instead of aborting on an impossible
+/// allocation. Memory is touched only as chunks are written, and values are
+/// committed to the `Vec` only after their bytes have arrived.
+///
+/// `write` is called with consecutive, zeroed byte chunks, each a whole number
+/// of values, which together cover exactly `len` values. `scalar_size` is the
+/// byte-swap unit on big-endian targets.
+///
+/// # Safety
+///
+/// `E` must have no padding and accept every bit pattern (as
+/// [`bytemuck::AnyBitPattern`] plus `bytemuck::NoUninit` promise).
+pub(crate) unsafe fn fill_le_vec<E>(
+    len: usize,
+    scalar_size: usize,
+    mut write: impl FnMut(&mut [u8]) -> Result<()>,
+) -> Result<Vec<E>> {
     let mut out: Vec<E> = Vec::new();
     if len == 0 {
         return Ok(out);
     }
-    let elem = core::mem::size_of::<E>();
-    // Validate the total fits in memory arithmetic before touching the reader.
+    let elem = core::mem::size_of::<E>().max(1);
+    // Validate the total fits in memory arithmetic before touching the writer.
     len.checked_mul(elem).ok_or(Error::InvalidSize)?;
 
-    // Grow in capped steps so a bogus `len` can't force a huge up-front allocation;
-    // each step's elements are committed (`set_len`) only after their bytes arrive.
-    const STEP_BYTES: usize = 8 * 1024 * 1024;
-    let step_elems = (STEP_BYTES / elem.max(1)).max(1);
+    let first = len.min((crate::de::MAX_PREALLOC_BYTES / elem).max(1));
+    out.try_reserve_exact(first)
+        .map_err(|_| Error::Message("allocation failed for slice"))?;
+    let chunk = (FILL_CHUNK_BYTES / elem).max(1);
     let mut filled = 0usize;
     while filled < len {
-        let take = step_elems.min(len - filled);
-        out.try_reserve(take)
-            .map_err(|_| Error::Message("allocation failed for slice"))?;
-        // SAFETY: `take` elements were just reserved past `filled`; zero-initialize
-        // their bytes (a valid bit pattern for every supported scalar, so a valid
-        // `E`), read exactly those bytes from the reader, then commit them. On a
-        // read error `set_len` is not reached, so the reserved-but-unwritten tail
-        // is never observed as initialized.
+        if filled == out.capacity() {
+            // The first step's bytes arrived: the count has earned the rest.
+            out.try_reserve_exact(len - filled)
+                .map_err(|_| Error::Message("allocation failed for slice"))?;
+        }
+        let take = chunk.min(len - filled).min(out.capacity() - filled);
+        // SAFETY: `take` values past `filled` are within the capacity reserved
+        // above. Their bytes are zeroed (a valid `E`, per the caller's
+        // contract), written, then committed; on a writer error `set_len` is
+        // not reached, so nothing unwritten is ever observed as initialized.
         unsafe {
             let start = out.as_mut_ptr().add(filled) as *mut u8;
             let nbytes = take * elem;
             core::ptr::write_bytes(start, 0, nbytes);
             let dst = core::slice::from_raw_parts_mut(start, nbytes);
-            // Preserve the real reader error (a genuine IO failure is not an EOF);
-            // the header/size reads above use `Eof` since a failure there is a
-            // truncated array header.
-            reader.read_exact(dst).map_err(Error::from)?;
+            write(dst)?;
+            #[cfg(not(target_endian = "little"))]
+            {
+                // Big-endian: the wire is little-endian, so reverse each scalar.
+                for s in dst.chunks_exact_mut(scalar_size) {
+                    s.reverse();
+                }
+            }
             out.set_len(filled + take);
         }
         filled += take;
     }
-
-    #[cfg(not(target_endian = "little"))]
-    {
-        // Big-endian: the wire is little-endian, so reverse each scalar in place.
-        let payload = len * elem;
-        let bytes =
-            unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, payload) };
-        for s in bytes.chunks_exact_mut(scalar_size) {
-            s.reverse();
-        }
-    }
     #[cfg(target_endian = "little")]
     let _ = scalar_size;
-
     Ok(out)
 }
 

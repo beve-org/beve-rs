@@ -49,6 +49,7 @@ pub mod fast;
 pub mod field;
 mod header;
 mod json;
+mod lend;
 #[cfg(feature = "mat")]
 pub mod mat;
 #[cfg(feature = "mat")]

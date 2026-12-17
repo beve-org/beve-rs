@@ -224,6 +224,11 @@ pub(crate) fn widen_complex_components(
     dst_class: u8,
     dst_bc: u8,
 ) -> Option<Vec<u8>> {
+    // The converter below refuses every non-float destination; refuse it here
+    // too, before sizing a buffer it would never write.
+    if dst_class != NUM_FLOAT {
+        return None;
+    }
     let src_width = numeric_width(src_class, src_bc)?;
     let dst_width = numeric_width(dst_class, dst_bc)?;
     if !src.len().is_multiple_of(src_width) {
@@ -594,29 +599,30 @@ impl<'de> Deserializer<'de> {
             ))),
             ComplexArrayPlan::Widen { payload_len } => {
                 let src = self.peek_exact(payload_len)?;
-                if let Some(mut sink) = crate::lend::take(marker) {
-                    // `complex_array_plan` only widens between known widths.
-                    let src_width = numeric_width(src_class, src_byte_code)
-                        .ok_or(Error::Unsupported("unsupported complex component width"))?;
-                    let mut rest = src;
-                    sink.fill(len, 2 * scalar_size, &mut |dst| {
-                        let (chunk, tail) = rest.split_at(dst.len() / scalar_size * src_width);
-                        rest = tail;
-                        if widen_complex_components_into(
-                            chunk,
-                            src_class,
-                            src_byte_code,
-                            class,
-                            byte_code,
-                            dst,
-                        ) {
-                            Ok(())
-                        } else {
-                            Err(Error::Unsupported(
-                                "complex widening plan and converter disagree",
-                            ))
-                        }
-                    })?;
+                // `complex_array_plan` only widens between known widths.
+                let src_width = numeric_width(src_class, src_byte_code)
+                    .ok_or(Error::Unsupported("unsupported complex component width"))?;
+                let mut rest = src;
+                let lent = crate::lend::fill(marker, len, 2 * scalar_size, &mut |dst| {
+                    let (chunk, tail) = rest.split_at(dst.len() / scalar_size * src_width);
+                    rest = tail;
+                    if widen_complex_components_into(
+                        chunk,
+                        src_class,
+                        src_byte_code,
+                        class,
+                        byte_code,
+                        dst,
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(Error::Unsupported(
+                            "complex widening plan and converter disagree",
+                        ))
+                    }
+                });
+                if let Some(filled) = lent {
+                    filled?;
                     self.pos += payload_len;
                     return Ok(Some(ComplexArrayPayload::Lent));
                 }

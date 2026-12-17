@@ -629,10 +629,10 @@ pub fn read_complex_slice<T: BeveTypedSlice>(input: &[u8]) -> Result<Vec<Complex
 /// reader is left positioned immediately after the array, so it composes with
 /// further reads from the same stream.
 ///
-/// The first reserve is capped, so a corrupt or hostile length field fails the
-/// allocation gracefully (`Error`) rather than forcing one huge up-front
-/// allocation; the rest is reserved exactly once real bytes have arrived, and
-/// values are only committed to the `Vec` once their bytes have.
+/// The first reserve is capped and each later one at most doubles the capacity
+/// once the bytes before it have arrived, so a corrupt or hostile length field
+/// costs at most twice the bytes actually sent, never one huge up-front
+/// allocation; values are only committed to the `Vec` once their bytes have.
 pub fn read_typed_slice_from_reader<T: BeveTypedSlice, R: Read>(mut reader: R) -> Result<Vec<T>> {
     let mut hdr = [0u8; 1];
     reader.read_exact(&mut hdr).map_err(|_| Error::Eof)?;
@@ -707,15 +707,16 @@ fn read_le_payload<E, R: Read>(reader: &mut R, len: usize, scalar_size: usize) -
 const FILL_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Build a `Vec<E>` of `len` values whose little-endian bytes `write` produces,
-/// a chunk at a time, straight into the vector: no staging buffer, and no
-/// reallocation past the first step.
+/// a chunk at a time, straight into the vector: no staging buffer.
 ///
 /// `len` comes off the wire, so it is untrusted. The first reserve is capped at
-/// [`MAX_PREALLOC_BYTES`](crate::de::MAX_PREALLOC_BYTES); only once those
-/// bytes have arrived is the rest reserved, exactly and fallibly, so a forged
-/// count fails with an `Error` instead of aborting on an impossible
-/// allocation. Memory is touched only as chunks are written, and values are
-/// committed to the `Vec` only after their bytes have arrived.
+/// [`MAX_PREALLOC_BYTES`](crate::de::MAX_PREALLOC_BYTES), and each later one,
+/// made only once the capacity before it has been filled, at most doubles the
+/// capacity (never past `len`). A forged count therefore gets no more than
+/// twice the bytes that actually arrived, every reserve is fallible, and the
+/// reallocations stay logarithmic in `len`. Memory is touched only as chunks
+/// are written, and values are committed to the `Vec` only after their bytes
+/// have arrived.
 ///
 /// `write` is called with consecutive, zeroed byte chunks, each a whole number
 /// of values, which together cover exactly `len` values. `scalar_size` is the
@@ -745,8 +746,10 @@ pub(crate) unsafe fn fill_le_vec<E>(
     let mut filled = 0usize;
     while filled < len {
         if filled == out.capacity() {
-            // The first step's bytes arrived: the count has earned the rest.
-            out.try_reserve_exact(len - filled)
+            // Everything reserved so far has arrived. Grow by at most that
+            // much again: the count earns capacity only in step with real
+            // bytes, never all at once.
+            out.try_reserve_exact((len - filled).min(filled))
                 .map_err(|_| Error::Message("allocation failed for slice"))?;
         }
         let take = chunk.min(len - filled).min(out.capacity() - filled);

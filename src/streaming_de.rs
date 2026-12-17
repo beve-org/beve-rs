@@ -38,6 +38,14 @@ pub struct StreamingDeserializer<R: Read> {
     depth: usize,
 }
 
+/// Where this decoder's bulk typed-array marker put a matching array.
+enum StreamingTypedPayload {
+    /// Read into the destination the helper lent ([`crate::lend`]).
+    Lent,
+    /// Read into a buffer. Only when no destination was lent for the marker.
+    Owned(Vec<u8>),
+}
+
 /// What this decoder's bulk complex-array marker found on the wire. The slice
 /// decoder's twin ([`crate::de`]) has a borrowed variant in place of `Scalar`:
 /// a reader has nothing to lend, and cannot rewind past a header it has read.
@@ -210,17 +218,17 @@ impl<R: Read> StreamingDeserializer<R> {
 
     /// Streaming twin of `Deserializer::typed_array_payload`: if the value here is
     /// a typed numeric array matching `(class, byte_code)`, bulk-read its payload
-    /// straight into the destination lent for `marker` (`Some(None)`), or into a
-    /// `Vec<u8>` when none was lent (`Some(Some(bytes))`); otherwise return
-    /// `None` (the caller falls back to the element-wise path). Used by the bulk
-    /// `#[serde(with = ...)]` decode markers.
+    /// straight into the destination lent for `marker`, or into a `Vec<u8>` when
+    /// none was lent; otherwise return `None` (the caller falls back to the
+    /// element-wise path). Used by the bulk `#[serde(with = ...)]` decode
+    /// markers.
     fn typed_array_payload(
         &mut self,
         marker: &str,
         class: u8,
         byte_code: u8,
         elem_size: usize,
-    ) -> Result<Option<Option<Vec<u8>>>> {
+    ) -> Result<Option<StreamingTypedPayload>> {
         let header = self.peek_byte()?;
         if parse_type(header) == TYPE_TYPED_ARRAY
             && parse_subtype(header) == class
@@ -229,11 +237,15 @@ impl<R: Read> StreamingDeserializer<R> {
             self.read_byte()?;
             let len = self.read_size()? as usize;
             let payload = len.checked_mul(elem_size).ok_or(Error::InvalidSize)?;
-            if let Some(mut sink) = crate::lend::take(marker) {
-                sink.fill(len, elem_size, &mut |dst| self.read_exact_into(dst))?;
-                return Ok(Some(None));
+            let lent =
+                crate::lend::fill(marker, len, elem_size, &mut |dst| self.read_exact_into(dst));
+            if let Some(filled) = lent {
+                filled?;
+                return Ok(Some(StreamingTypedPayload::Lent));
             }
-            Ok(Some(Some(self.read_exact_vec(payload)?)))
+            Ok(Some(StreamingTypedPayload::Owned(
+                self.read_exact_vec(payload)?,
+            )))
         } else {
             Ok(None)
         }
@@ -282,18 +294,29 @@ impl<R: Read> StreamingDeserializer<R> {
         // element-wise access reads the payload itself.
         let plan =
             complex_array_plan(src_class, src_byte_code, len, class, byte_code, scalar_size)?;
-        if !matches!(plan, ComplexArrayPlan::ElementWise)
-            && let Some(mut sink) = crate::lend::take(marker)
-        {
-            let value_size = 2 * scalar_size;
-            if matches!(plan, ComplexArrayPlan::AsIs { .. }) {
-                sink.fill(len, value_size, &mut |dst| self.read_exact_into(dst))?;
-            } else {
+        let value_size = 2 * scalar_size;
+        match plan {
+            ComplexArrayPlan::AsIs { payload_len } => {
+                let lent = crate::lend::fill(marker, len, value_size, &mut |dst| {
+                    self.read_exact_into(dst)
+                });
+                if let Some(filled) = lent {
+                    filled?;
+                    return Ok(Some(StreamingComplexPayload::Lent));
+                }
+                Ok(Some(StreamingComplexPayload::Owned(
+                    self.read_exact_vec(payload_len)?,
+                )))
+            }
+            ComplexArrayPlan::Widen { payload_len } => {
                 // `complex_array_plan` only widens between known widths.
                 let src_width = numeric_width(src_class, src_byte_code)
                     .ok_or(Error::Unsupported("unsupported complex component width"))?;
+                // Each chunk is staged at the source width, then widened into
+                // the destination: the staging buffer is chunk-sized, not
+                // array-sized.
                 let mut raw = Vec::new();
-                sink.fill(len, value_size, &mut |dst| {
+                let lent = crate::lend::fill(marker, len, value_size, &mut |dst| {
                     raw.resize(dst.len() / scalar_size * src_width, 0);
                     self.read_exact_into(&mut raw)?;
                     if widen_complex_components_into(
@@ -310,15 +333,11 @@ impl<R: Read> StreamingDeserializer<R> {
                             "complex widening plan and converter disagree",
                         ))
                     }
-                })?;
-            }
-            return Ok(Some(StreamingComplexPayload::Lent));
-        }
-        match plan {
-            ComplexArrayPlan::AsIs { payload_len } => Ok(Some(StreamingComplexPayload::Owned(
-                self.read_exact_vec(payload_len)?,
-            ))),
-            ComplexArrayPlan::Widen { payload_len } => {
+                });
+                if let Some(filled) = lent {
+                    filled?;
+                    return Ok(Some(StreamingComplexPayload::Lent));
+                }
                 let raw = self.read_exact_vec(payload_len)?;
                 let widened =
                     widen_complex_components(&raw, src_class, src_byte_code, class, byte_code)
@@ -678,8 +697,8 @@ impl<'de, R: Read> serde::Deserializer<'de> for &mut StreamingDeserializer<R> {
                 // it from there (see `crate::lend`).
                 if let Some((class, byte_code, elem_size)) = crate::ext::typed_array_tag(name) {
                     return match self.typed_array_payload(name, class, byte_code, elem_size)? {
-                        Some(None) => visitor.visit_unit(),
-                        Some(Some(v)) => visitor.visit_byte_buf(v),
+                        Some(StreamingTypedPayload::Lent) => visitor.visit_unit(),
+                        Some(StreamingTypedPayload::Owned(v)) => visitor.visit_byte_buf(v),
                         None => self.deserialize_any(visitor),
                     };
                 }

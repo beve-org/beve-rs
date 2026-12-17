@@ -54,7 +54,6 @@
 //! helpers are a throughput change and never a semantic one.
 
 use std::cell::Cell;
-use std::rc::Rc;
 
 use bytemuck::AnyBitPattern;
 use serde::de::{self, Visitor};
@@ -63,7 +62,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::de::reserve_from_hint;
 use crate::ext::{Complex, ComplexElement, ComplexSlice, serialize_typed_slice};
 use crate::fast::BeveTypedSlice;
-use crate::lend::Lend;
+use crate::lend::lend_vec;
 
 // ---------------------------------------------------------------------------
 // The markers for both array kinds live in `crate::ext`, next to the wrapper
@@ -121,11 +120,11 @@ fn bytes_to_vec<E: AnyBitPattern>(payload: &[u8], scalar_size: usize) -> Vec<E> 
 /// `lent` is where a streaming decoder leaves the array when it reads it
 /// straight into the destination the helper lent ([`crate::lend`]), saying so
 /// with `visit_unit`.
-struct TypedArrayVisitor<S> {
-    lent: Rc<Cell<Option<Vec<S>>>>,
+struct TypedArrayVisitor<'a, S> {
+    lent: &'a Cell<Option<Vec<S>>>,
 }
 
-impl<'de, S> Visitor<'de> for TypedArrayVisitor<S>
+impl<'de, S> Visitor<'de> for TypedArrayVisitor<'_, S>
 where
     S: BeveTypedSlice + AnyBitPattern + Deserialize<'de>,
 {
@@ -145,7 +144,7 @@ where
         Ok(bytes_to_vec::<S>(&v, S::ELEM_SIZE))
     }
     fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        take_lent(&self.lent, &self)
+        take_lent(self.lent, &self)
     }
     fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut out = Vec::with_capacity(reserve_from_hint::<S>(seq.size_hint()));
@@ -162,12 +161,12 @@ where
 /// Visitor for a complex array decoded into `Vec<T>`, where `T` is layout-
 /// compatible with `Complex<S>` (two contiguous `S` scalars: re then im).
 /// `lent` as for [`TypedArrayVisitor`].
-struct ComplexArrayVisitor<S, T> {
-    lent: Rc<Cell<Option<Vec<T>>>>,
+struct ComplexArrayVisitor<'a, S, T> {
+    lent: &'a Cell<Option<Vec<T>>>,
     scalar: core::marker::PhantomData<S>,
 }
 
-impl<'de, S, T> Visitor<'de> for ComplexArrayVisitor<S, T>
+impl<'de, S, T> Visitor<'de> for ComplexArrayVisitor<'_, S, T>
 where
     S: BeveTypedSlice,
     T: AnyBitPattern + Deserialize<'de>,
@@ -188,7 +187,7 @@ where
         Ok(bytes_to_vec::<T>(&v, S::ELEM_SIZE))
     }
     fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        take_lent(&self.lent, &self)
+        take_lent(self.lent, &self)
     }
     fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut out = Vec::with_capacity(reserve_from_hint::<T>(seq.size_hint()));
@@ -275,11 +274,10 @@ pub mod typed {
                 pub fn deserialize<'de, D: Deserializer<'de>>(
                     deserializer: D,
                 ) -> Result<Vec<$module>, D::Error> {
-                    let lend = Lend::<$module>::new($nt, core::mem::size_of::<$module>());
-                    deserializer.deserialize_newtype_struct(
-                        $nt,
-                        TypedArrayVisitor::<$module> { lent: lend.slot() },
-                    )
+                    lend_vec::<$module, _>($nt, core::mem::size_of::<$module>(), |lent| {
+                        deserializer
+                            .deserialize_newtype_struct($nt, TypedArrayVisitor::<$module> { lent })
+                    })
                 }
             }
         };
@@ -565,14 +563,15 @@ pub mod complex_array {
                     T: ComplexElement<Component = $scalar> + AnyBitPattern + Deserialize<'de>,
                 {
                     assert_complex_layout::<$scalar, T>();
-                    let lend = Lend::<T>::new($nt, core::mem::size_of::<$scalar>());
-                    deserializer.deserialize_newtype_struct(
-                        $nt,
-                        ComplexArrayVisitor::<$scalar, T> {
-                            lent: lend.slot(),
-                            scalar: core::marker::PhantomData,
-                        },
-                    )
+                    lend_vec::<T, _>($nt, core::mem::size_of::<$scalar>(), |lent| {
+                        deserializer.deserialize_newtype_struct(
+                            $nt,
+                            ComplexArrayVisitor::<$scalar, T> {
+                                lent,
+                                scalar: core::marker::PhantomData,
+                            },
+                        )
+                    })
                 }
             }
         };
@@ -736,7 +735,7 @@ mod lend_route_tests {
                     im: -(i as f32) * 0.5,
                 })
                 .collect(),
-            rows: vec![vec![], (0..n as u16).collect(), vec![9]],
+            rows: vec![vec![], (0..n).map(|i| i as u16).collect(), vec![9]],
         }
     }
 
@@ -806,7 +805,6 @@ mod lend_route_tests {
         use super::{ComplexArrayVisitor, TypedArrayVisitor};
         use serde::Deserializer as _;
         use std::cell::Cell;
-        use std::rc::Rc;
 
         let want = frame(LONG);
         let before = taken();
@@ -816,7 +814,7 @@ mod lend_route_tests {
             .deserialize_newtype_struct(
                 crate::ext::NT_TYPED_ARRAY_F64,
                 TypedArrayVisitor::<f64> {
-                    lent: Rc::new(Cell::new(None)),
+                    lent: &Cell::new(None),
                 },
             )
             .unwrap();
@@ -827,7 +825,7 @@ mod lend_route_tests {
             .deserialize_newtype_struct(
                 crate::ext::NT_COMPLEX_ARRAY_F32,
                 ComplexArrayVisitor::<f32, Complex<f32>> {
-                    lent: Rc::new(Cell::new(None)),
+                    lent: &Cell::new(None),
                     scalar: core::marker::PhantomData,
                 },
             )
